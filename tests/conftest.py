@@ -121,6 +121,7 @@ DOMAIN_MODULES = {
         "test_sticker_features",
         "test_group_sticker_features",
         "test_sticker_features_batch2",
+        "test_sticker_story_selection_index",
         "test_sticker_data",
         "test_analysis_reports",
         "test_analysis_reports_service",

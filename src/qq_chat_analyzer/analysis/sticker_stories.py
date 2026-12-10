@@ -5,6 +5,7 @@ References and IDs are scoped to one analysis run. No media reads or text export
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import groupby
@@ -273,46 +274,87 @@ def _select_independent_stories(
                 result.add((name,))
         return result
 
-    def repeated(a, b):
-        if a[0] != b[0]:
-            return False
-        if a[0] == "trends":
-            # Overlapping scans of the same directional episode remain one
-            # narrative even when they concern different materials.
-            return a[:-2] == b[:-2] and max(a[-2], b[-2]) < min(a[-1], b[-1])
-        if a[0] in ("adoptions", "reunions"):
-            # Both observations must be near: the same member's events months
-            # apart, or a ten-day and a seven-month interval, are not repeats.
-            return a[:-2] == b[:-2] and all(
-                abs(date.fromisoformat(x).toordinal()-date.fromisoformat(y).toordinal()) <= 7
-                for x, y in zip(a[-2:], b[-2:]))
-        return a == b
+    exact = set()
+    intervals = {}
+    nearby = {}
+    ordinals = {}
+    covered = set()
 
-    def novel_patterns(ps, seen):
-        return {p for p in ps if not any(repeated(p, old) for old in seen)}
+    def days(value):
+        if value not in ordinals:
+            ordinals[value] = date.fromisoformat(value).toordinal()
+        return ordinals[value]
+
+    def repeated(p):
+        if p[0] == "trends":
+            start, end = p[-2:]
+            spans = intervals.get(p[:-2], ())
+            pos = bisect_left(spans, (end,))
+            return start < end and pos > 0 and spans[pos-1][1] > start
+        if p[0] in ("adoptions", "reunions"):
+            x, y = map(days, p[-2:])
+            buckets = nearby.get(p[:-2], {})
+            # Eight-day cells cover the inclusive seven-day tolerance with
+            # only the neighboring cells; both dates must still match.
+            return any(abs(x-a) <= 7 and abs(y-b) <= 7
+                       for bx in range(x//8-1, x//8+2)
+                       for by in range(y//8-1, y//8+2)
+                       for a, b in buckets.get((bx, by), ()))
+        return p in exact
+
+    def remember(ps):
+        for p in ps:
+            covered.add(p[0])
+            if p[0] == "trends":
+                start, end = p[-2:]
+                if start >= end:
+                    continue
+                spans = intervals.setdefault(p[:-2], [])
+                # Store the union of seen half-open intervals. Queries retain
+                # strict overlap, so touching episodes remain independent.
+                left = bisect_left(spans, (start,))
+                if left and spans[left-1][1] >= start:
+                    left -= 1
+                    start = spans[left][0]
+                right = left
+                while right < len(spans) and spans[right][0] <= end:
+                    end = max(end, spans[right][1])
+                    right += 1
+                spans[left:right] = [(start, end)]
+            elif p[0] in ("adoptions", "reunions"):
+                x, y = map(days, p[-2:])
+                nearby.setdefault(p[:-2], {}).setdefault((x//8, y//8), set()).add((x, y))
+            else:
+                exact.add(p)
+
+    def novel_patterns(ps):
+        return {p for p in ps if not repeated(p)}
 
     # Prefer a different kind of discovery after the strongest story. A new
     # material alone does not make the same adoption/trend narrative novel.
     # Distinct relay events and the other member's habits can still fill space
     # when no new kind remains. Never manufacture a quota or raise the cap.
     selected = []
-    seen = {p for story in previous for p in patterns(story)}
+    remember({p for story in previous for p in patterns(story)})
     rejected_repeats = 0
     remaining = [(s, patterns(s)) for s in ranked]
+    candidate_kinds = {p[0] for _, ps in remaining for p in ps}
     lead_order = ("reunions", "relays", "shared_habits", "adoptions", "signatures", "styles", "trends")
     while remaining and (limit is None or len(selected) < limit):
-        covered = {p[0] for p in seen}
-        fresh = [(s, ps) for s, ps in remaining if novel_patterns(ps, seen)]
-        rejected_repeats += len(remaining)-len(fresh)
-        remaining = fresh
-        if not remaining:
-            break
-        pos = next((i for i, (_, ps) in enumerate(remaining) if any(p[0] not in covered for p in ps)), 0)
+        # An uncovered kind is necessarily novel. Prefer its first ranked
+        # candidate; otherwise discard repeats lazily in ranking order. Since
+        # seen patterns only grow, a rejected candidate can never become fresh.
+        pos = (next((i for i, (_, ps) in enumerate(remaining)
+                     if any(p[0] not in covered for p in ps)), 0)
+               if candidate_kinds-covered else 0)
         story, ps = remaining.pop(pos)
-        novel = {p[0] for p in novel_patterns(ps, seen)}
+        novel = {p[0] for p in novel_patterns(ps)}
+        if not novel:
+            rejected_repeats += 1
+            continue
         selected.append(replace(story, lead_finding=next(n for n in lead_order if n in (novel-covered or novel))))
-        seen.update(ps)
-    repeated_after_cap = sum(not novel_patterns(ps, seen) for _, ps in remaining)
+        remember(ps)
+    repeated_after_cap = sum(not novel_patterns(ps) for _, ps in remaining)
     return (tuple(selected),
             rejected_repeats+repeated_after_cap, len(remaining)-repeated_after_cap)
 
